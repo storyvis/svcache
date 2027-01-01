@@ -59,7 +59,11 @@ pub struct CacheMetadata {
     pub initialized: bool,
     pub loaded_at: Option<chrono::DateTime<Utc>>,
     pub count: usize,
+    /// TTL in whole seconds, rounded down (a sub-second TTL reads 0); see `ttl_ms`.
     pub ttl_secs: Option<u64>,
+    /// TTL in milliseconds, rounded up, as the cache applies it.
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
     pub max_entries: Option<usize>,
     pub evicted_count: u64,
     pub hit_count: u64,
@@ -74,6 +78,7 @@ impl Default for CacheMetadata {
             loaded_at: None,
             count: 0,
             ttl_secs: None,
+            ttl_ms: None,
             max_entries: None,
             evicted_count: 0,
             hit_count: 0,
@@ -118,9 +123,13 @@ impl ManualClock {
 
     pub fn advance(&self, by: Duration) {
         let by = duration_ms(by);
-        let _ = self
-            .0
-            .fetch_update(Relaxed, Relaxed, |now| Some(now.saturating_add(by)));
+        let mut now = self.0.load(Relaxed);
+        while let Err(cur) =
+            self.0
+                .compare_exchange_weak(now, now.saturating_add(by), Relaxed, Relaxed)
+        {
+            now = cur;
+        }
     }
 
     pub fn now(&self) -> Duration {
@@ -209,11 +218,11 @@ mod map {
     use super::*;
     use dashmap::DashMap;
 
-    pub struct Map<K, V>(DashMap<K, V>);
+    pub struct Map<K, V>(DashMap<K, V, foldhash::fast::RandomState>);
 
     impl<K: Hash + Eq, V> Map<K, V> {
         pub fn new() -> Self {
-            Self(DashMap::new())
+            Self(DashMap::with_hasher(foldhash::fast::RandomState::default()))
         }
 
         #[inline]
@@ -266,11 +275,11 @@ mod map {
     use std::collections::HashMap;
     use std::sync::{PoisonError, RwLock};
 
-    pub struct Map<K, V>(RwLock<HashMap<K, V>>);
+    pub struct Map<K, V>(RwLock<HashMap<K, V, foldhash::fast::RandomState>>);
 
     impl<K: Hash + Eq, V> Map<K, V> {
         pub fn new() -> Self {
-            Self(RwLock::new(HashMap::new()))
+            Self(RwLock::new(HashMap::with_hasher(Default::default())))
         }
 
         #[inline]
@@ -546,6 +555,7 @@ impl<T: CacheKey> SvCacheBuilder<T> {
         let interval_ms = duration_ms(interval).max(1);
         let metadata = CacheMetadata {
             ttl_secs: self.ttl.map(|d| d.as_secs()),
+            ttl_ms: self.ttl.map(duration_ms),
             max_entries: self.max_entries,
             ..Default::default()
         };
@@ -885,13 +895,17 @@ impl<T: CacheKey> SvCache<T> {
             keep.insert(item.id());
             self.insert_locked(&mut st, item, false, &mut out);
         }
-        let stale: Vec<T::Id> = st
-            .slots
-            .iter()
-            .flatten()
-            .filter(|n| !keep.contains(&n.key))
-            .map(|n| n.key.clone())
-            .collect();
+        // Walk the live list, not the slab: after a shrink the slab keeps its
+        // historical length, and scanning its holes made `load` O(peak size).
+        let mut stale: Vec<T::Id> = Vec::new();
+        let mut i = st.head;
+        while i != NIL {
+            let n = st.node(i);
+            if !keep.contains(&n.key) {
+                stale.push(n.key.clone());
+            }
+            i = n.older;
+        }
         drop(keep);
         for k in stale {
             if let Some((k, e)) = self.remove_locked(&mut st, &k, |_| true) {

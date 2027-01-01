@@ -262,7 +262,38 @@ fn concurrent_get_with() {
     );
 }
 
+fn load_after_shrink() {
+    #[derive(Clone)]
+    struct Item(u64);
+    impl CacheKey for Item {
+        type Id = u64;
+        fn id(&self) -> u64 {
+            self.0
+        }
+    }
+    let items: Vec<Item> = (0..100).map(Item).collect();
+    let fresh = SvCache::new();
+    fresh.load(items.clone());
+    let shrunk = SvCache::new();
+    for i in 0..1_000_000 {
+        shrunk.insert(Item(i));
+    }
+    for i in 100..1_000_000 {
+        shrunk.remove(&i);
+    }
+    for (name, c) in [("fresh", &fresh), ("after shrinking from 1M", &shrunk)] {
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let t = Instant::now();
+            c.load(items.clone());
+            best = best.min(t.elapsed().as_nanos() as f64 / 1e3);
+        }
+        println!("load(100 items), {name}: {best:.1} us");
+    }
+}
+
 fn main() {
+    load_after_shrink();
     concurrent_get();
     insert_at_capacity();
     insert_at_capacity_mt();

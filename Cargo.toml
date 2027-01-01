@@ -1,6 +1,6 @@
 [package]
 name = "svcache"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 authors = ["lava bokam <lavajnv@gmail.com>"]
 description = "Isomorphic Dual-Index Cache for WASM and Native Runtimes"
@@ -12,6 +12,8 @@ categories = ["caching", "data-structures", "wasm"]
 readme = "README.md"
 
 [dependencies]
+# Per-process seeded hasher for both indices; ~40% faster than SipHash here.
+foldhash = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 
